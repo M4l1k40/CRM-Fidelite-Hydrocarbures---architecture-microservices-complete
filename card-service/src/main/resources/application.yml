@@ -1,0 +1,11 @@
+spring:
+  application:
+    name: card-service
+  config:
+    import: optional:configserver:http://config-server:8888
+eureka:
+  client:
+    service-url:
+      defaultZone: http://eureka:${EUREKA_PASSWORD:eureka-secret}@eureka-server:8761/eureka/
+  instance:
+    prefer-ip-address: true

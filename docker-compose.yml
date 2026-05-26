@@ -1,0 +1,240 @@
+networks:
+  hydro-crm-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  kafka_data:
+  zookeeper_data:
+
+services:
+
+  # ─── Infrastructure ─────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: hydro-postgres
+    environment:
+      POSTGRES_USER: crm_user
+      POSTGRES_PASSWORD: crm_pass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init-multiple-dbs.sh:/docker-entrypoint-initdb.d/init-multiple-dbs.sh
+    ports:
+      - "5432:5432"
+    networks:
+      - hydro-crm-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crm_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: hydro-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper
+    networks:
+      - hydro-crm-net
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: hydro-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka_data:/var/lib/kafka
+    ports:
+      - "9092:9092"
+    networks:
+      - hydro-crm-net
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:23.0
+    container_name: hydro-keycloak
+    command: start-dev --import-realm
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/db_customer
+      KC_DB_USERNAME: crm_user
+      KC_DB_PASSWORD: crm_pass
+      KC_DB_SCHEMA: keycloak
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASS:-admin123}
+      KC_HOSTNAME_URL: http://localhost:8180
+      KC_HOSTNAME_ADMIN_URL: http://localhost:8180
+    volumes:
+      - ./docker/keycloak/realm-hydro-crm.json:/opt/keycloak/data/import/realm-hydro-crm.json
+    ports:
+      - "8180:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - hydro-crm-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/health/ready || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+
+  # ─── Spring Cloud Platform ───────────────────────────────────
+  eureka-server:
+    build:
+      context: .                          # RACINE du projet
+      dockerfile: eureka-server/Dockerfile
+    container_name: hydro-eureka
+    environment:
+      EUREKA_PASSWORD: eureka-secret
+    ports:
+      - "8761:8761"
+    networks:
+      - hydro-crm-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:8761/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+
+  config-server:
+    build:
+      context: .
+      dockerfile: config-server/Dockerfile
+    container_name: hydro-config
+    depends_on:
+      eureka-server:
+        condition: service_healthy
+    environment:
+      EUREKA_PASSWORD: eureka-secret
+    ports:
+      - "8888:8888"
+    networks:
+      - hydro-crm-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- http://localhost:8888/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: api-gateway/Dockerfile
+    container_name: hydro-gateway
+    depends_on:
+      config-server:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    environment:
+      KEYCLOAK_URL: http://keycloak:8080
+      EUREKA_PASSWORD: eureka-secret
+    ports:
+      - "8080:8080"
+    networks:
+      - hydro-crm-net
+
+  # ─── Microservices Métier ────────────────────────────────────
+  customer-service:
+    build:
+      context: .
+      dockerfile: customer-service/Dockerfile
+    container_name: hydro-customer
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_USER: crm_user
+      DB_PASS: crm_pass
+      KAFKA_SERVERS: kafka:9092
+      KEYCLOAK_URL: http://keycloak:8080
+      EUREKA_PASSWORD: eureka-secret
+    networks:
+      - hydro-crm-net
+
+  card-service:
+    build:
+      context: .
+      dockerfile: card-service/Dockerfile
+    container_name: hydro-card
+    depends_on:
+      postgres:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_USER: crm_user
+      DB_PASS: crm_pass
+      KEYCLOAK_URL: http://keycloak:8080
+      EUREKA_PASSWORD: eureka-secret
+    networks:
+      - hydro-crm-net
+
+  points-service:
+    build:
+      context: .
+      dockerfile: points-service/Dockerfile
+    container_name: hydro-points
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_USER: crm_user
+      DB_PASS: crm_pass
+      KAFKA_SERVERS: kafka:9092
+      KEYCLOAK_URL: http://keycloak:8080
+      EUREKA_PASSWORD: eureka-secret
+    networks:
+      - hydro-crm-net
+
+  reward-service:
+    build:
+      context: .
+      dockerfile: reward-service/Dockerfile
+    container_name: hydro-reward
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      config-server:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_USER: crm_user
+      DB_PASS: crm_pass
+      KAFKA_SERVERS: kafka:9092
+      KEYCLOAK_URL: http://keycloak:8080
+      EUREKA_PASSWORD: eureka-secret
+    networks:
+      - hydro-crm-net
